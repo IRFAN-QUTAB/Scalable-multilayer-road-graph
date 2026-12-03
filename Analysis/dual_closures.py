@@ -12,6 +12,31 @@ from dual_metrics import (load_dual, build_graphs, pagerank_paper, adapted_clust
                           louvain_runs)
 
 
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
+
+
 def norm_id(series):
     """ids as text without a trailing '.0' (the same id can be read as 1 or 1.0)"""
     s = series.astype(str).str.strip()
@@ -70,8 +95,8 @@ def first_number(value):
 class Primal:
     def __init__(self, nodes_csv, rels_csv, edge_keys_csv, key):
         t = time.time()
-        nodes = pd.read_csv(nodes_csv, usecols=['osmnode_id', 'x', 'y'], dtype={'osmnode_id': str}, low_memory=False)
-        rels = pd.read_csv(rels_csv, dtype=str, low_memory=False)
+        nodes = read_graph_csv(nodes_csv, usecols=['osmnode_id', 'x', 'y'], dtype={'osmnode_id': str}, low_memory=False)
+        rels = read_graph_csv(rels_csv, dtype=str, low_memory=False)
         for c in ('length', 'driveable', 'status', 'lanes', 'osmway_id', 'maxspeed', 'highway'):
             if c not in rels.columns:
                 rels[c] = np.nan
