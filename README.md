@@ -222,17 +222,3 @@ python3 cell_overlap_benchmark.py --latitude 41.9028 --longitude 12.4964 --dista
 
 Both run `road_network_parallel.py`. The times of the scaling and overlap tables of the paper include the bulk
 import of the final CSV files into Neo4j (`Neo4j/bulk_import.py`).
-
-### 7. Construction strategies
-
-Each configuration was run once on the same machine; the total time ends when the graph is stored in Neo4j.
-
-* Single request, NetworkX: `road_network_single_request.py --storage networkx`, then `Neo4j/bulk_import.py`
-  on its output folder (the import time is added).
-* Single request, Neo4j: `road_network_single_request.py --storage neo4j`.
-* Cell-based, NetworkX: `road_network_parallel.py` (`--workers 1` or `--workers 16`), then `Neo4j/bulk_import.py`
-  (the import time is added).
-* Cell-based, Neo4j: `Neo4j/neo4j_road_network.py` (one process), then `Neo4j/bulk_import.py` on the import folder
-  (the import time is added).
-* Data source: local Overpass server (`--overpass-url URL`), local OSM file (`--source file --pbf FILE`, single
-  request only), or the public Overpass API (no `--overpass-url`).
