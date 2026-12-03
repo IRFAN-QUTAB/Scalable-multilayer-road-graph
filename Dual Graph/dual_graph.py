@@ -1,36 +1,3 @@
-"""
-Dual graphs of a road network graph (CSV files of the cell-based pipeline).
-
-1. Name-based dual graph (main output, folder --output): one RoadOsm node per road name, and CONNECTED edges
-   built with the junction rule (from a road with a segment entering a junction to a road with a segment
-   leaving it), the roundabout rule and the unnamed-segment rule.
-   Unnamed-segment rule: the chain of unnamed segments can also pass through unnamed roundabout segments.
-   Remaining roads: after the three rules, a road that is still not connected to the largest component
-   is connected to the nearest road of the largest component that can be reached in the primal graph
-   (shortest path, directions ignored); these CONNECTED edges have via = 'path'. They are added only for
-   roads outside the largest component, so the rest of the dual graph is not changed.
-   Attributes of the RoadOsm nodes:
-     distance        length of the road, every road segment counted once
-     segment_count   number of road segments
-     junction_count  number of junctions (primal nodes) of the road
-     lane_km         sum of length x lanes over the segments with a lanes tag (km)
-     lanes_known     share of the length of the road with a lanes tag
-     span_m          diagonal of the bounding box of the road (m)
-     pieces, max_gap_m  connected pieces of the road and largest distance between them (see 2)
-2. Roads with the same name that are not connected: for every name the
-   segments are grouped into connected pieces and the distance between the pieces is measured
-   (name_pieces.csv, name_pieces_summary.txt).
-3. Alternative dual graphs built in the same run, with the same CONNECTED rules (folder --output/...):
-     name_split/  a road is a name and a connected part of it: pieces of the same name that are more than
-                  --split-gap metres apart become different RoadOsm nodes (e.g. two streets with the same
-                  name in two different towns).
-     strokes/     a road is a stroke (geometric continuity, momepy COINS), named or not; the CONNECTED
-                  edges are built with the junction rule (strokes already follow roundabouts and unnamed
-                  segments).  Needs momepy (pip install momepy); skipped with --no-strokes.
-4. edge_keys.csv: road key of every primal edge in the three dual graphs (name, name_split, stroke).
-5. dual_report.txt in every folder: nodes, edges, edges by rule (junction / roundabout / unnamed),
-   reciprocity, named and unnamed length of the primal graph, time of each step.
-"""
 import argparse
 import math
 import os
@@ -43,6 +10,31 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
+
+
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
 
 
 def is_missing(value):
@@ -391,8 +383,8 @@ class DualGraphGenerator:
 
 def load_primal_graph(nodes_csv, rels_csv):
     t = time.time()
-    nodes_df = pd.read_csv(nodes_csv, low_memory=False)
-    rels_df = pd.read_csv(rels_csv, low_memory=False)
+    nodes_df = read_graph_csv(nodes_csv, low_memory=False)
+    rels_df = read_graph_csv(rels_csv, low_memory=False)
     G = nx.MultiDiGraph()
     node_cols = [c for c in nodes_df.columns if c != 'osmnode_id']
     for values in zip(nodes_df['osmnode_id'], *[nodes_df[c] for c in node_cols]):
