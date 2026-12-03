@@ -12,6 +12,32 @@ from scipy.stats import spearmanr
 
 from dual_closures import norm_id
 
+
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
+
+
 METRICS = ['degree', 'betweenness_norm', 'pagerank', 'harmonic_closeness']
 
 
@@ -34,7 +60,7 @@ def main():
     o = p.parse_args()
     os.makedirs(o.output, exist_ok=True)
 
-    rels = pd.read_csv(o.rels_csv, dtype=str, usecols=lambda c: c in ('source_id', 'target_id', 'osmway_id', 'length', 'status'),
+    rels = read_graph_csv(o.rels_csv, dtype=str, usecols=lambda c: c in ('source_id', 'target_id', 'osmway_id', 'length', 'status'),
                        low_memory=False)
     keys = pd.read_csv(o.edge_keys, dtype=str, keep_default_na=False, na_values=[''])
     for df in (rels, keys):
