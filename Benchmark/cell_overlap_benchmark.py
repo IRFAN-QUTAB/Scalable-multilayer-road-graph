@@ -11,6 +11,32 @@ import subprocess
 import sys
 import time
 
+
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
+
+
 PATTERNS = {
     'cells': r"Will generate (\d+) sections",
     'download_s': r"Phase time - download and processing of the sections: ([\d.]+) seconds",
@@ -21,7 +47,7 @@ PATTERNS = {
     'mem_max_gb': r"Peak memory \(largest single process\): ([\d.]+) GB",
     'nodes': r"^Nodes: (\d+)",
     'edges': r"^Edges: (\d+)",
-    'retries': r"(Retry \d+/\d+)",
+    'retries': r"(Error processing section \d+ \(attempt \d+\))",
 }
 
 
@@ -61,8 +87,8 @@ def graph_fingerprint(out_dir):
         s = s.astype(str).str.strip()
         return s.where(~s.str.endswith('.0'), s.str[:-2])
 
-    nodes = norm(pd.read_csv(n_path, usecols=['osmnode_id'], dtype=str)['osmnode_id'])
-    rels = pd.read_csv(r_path, usecols=['source_id', 'target_id', 'osmway_id'], dtype=str)
+    nodes = norm(read_graph_csv(n_path, usecols=['osmnode_id'], dtype=str)['osmnode_id'])
+    rels = read_graph_csv(r_path, usecols=['source_id', 'target_id', 'osmway_id'], dtype=str)
     edges = norm(rels['source_id']) + '|' + norm(rels['target_id']) + '|' + norm(rels['osmway_id'].fillna(''))
     h = hashlib.sha256()
     h.update('\n'.join(sorted(nodes)).encode())
@@ -83,7 +109,7 @@ def main():
     p.add_argument('--repeats', type=int, default=1)
     p.add_argument('--overpass-url', type=str, default=None)
     p.add_argument('--output-base', type=str, required=True)
-    p.add_argument('--script', type=str, default=os.path.join(here, '..', '1_road_network', 'road_network_parallel.py'))
+    p.add_argument('--script', type=str, default=os.path.join(here, '..', 'Road Network', 'road_network_parallel.py'))
     p.add_argument('--keep', action='store_true', help='keep the output folder of every run (default: deleted '
                                                         'after the results are written)')
     o = p.parse_args()
