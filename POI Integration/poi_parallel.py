@@ -12,6 +12,32 @@ from scipy.spatial import KDTree
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
+
+
 try:
     import psutil
 except ImportError:
@@ -289,10 +315,10 @@ class NetworkXPOIGenerator:
         files of the road network. Only these columns are needed to link the POIs."""
         print("Loading road graph from CSV files...")
 
-        nodes_df = pd.read_csv(self.nodes_csv, low_memory=False)
+        nodes_df = read_graph_csv(self.nodes_csv, low_memory=False)
         print(f"Loaded {len(nodes_df)} road nodes")
 
-        rels_df = pd.read_csv(self.rels_csv, low_memory=False)
+        rels_df = read_graph_csv(self.rels_csv, low_memory=False)
         print(f"Loaded {len(rels_df)} road relationships")
 
         lat_col = 'lat' if 'lat' in nodes_df.columns else ('y' if 'y' in nodes_df.columns else None)
@@ -870,7 +896,7 @@ class NetworkXPOIGenerator:
         self.tags_edges = dedup_edges(self.tags_edges)
 
         print("Creating combined nodes file...")
-        original_nodes_df = pd.read_csv(self.nodes_csv)
+        original_nodes_df = read_graph_csv(self.nodes_csv)
 
         all_poi_nodes = self.osmnode_poi_nodes + self.osmnode_way_nodes + self.osmway_poi_nodes + self.tag_nodes
 
@@ -907,7 +933,7 @@ class NetworkXPOIGenerator:
         print(f"Exported {n_nodes} combined nodes")
 
         print("Creating combined edges file...")
-        original_rels_df = pd.read_csv(self.rels_csv)
+        original_rels_df = read_graph_csv(self.rels_csv)
 
         all_poi_edges = self.near_edges + self.part_of_edges + self.tags_edges
         entrance_ids = set(n['osmnode_id'] for n in self.osmnode_way_nodes if n.get('entrance'))
