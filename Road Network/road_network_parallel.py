@@ -17,6 +17,231 @@ import multiprocessing
 
 import threading
 import psutil
+import traceback
+import datetime
+import json
+import platform
+import re
+import subprocess
+import sys
+from osmnx import _overpass as _ox_overpass
+
+
+ox.settings.use_cache = False
+ox.settings.log_console = True
+
+HIGHWAY_REGEX = "motorway|trunk|primary|secondary|tertiary|residential|unclassified|service"
+CUSTOM_FILTER = f'["highway"~"{HIGHWAY_REGEX}"]'
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+
+
+def osmnx_settings():
+    names = ['overpass_url', 'overpass_rate_limit', 'requests_timeout', 'overpass_memory', 'max_query_area_size',
+             'overpass_settings', 'use_cache', 'log_console', 'requests_kwargs', 'http_user_agent']
+    return {n: repr(getattr(ox.settings, n, 'n/a')) for n in names}
+
+
+REQUESTS = {'count': 0, 'seconds': 0.0, 'planned': None, 'current': 0, 'remarks': []}
+_osmnx_overpass_request = _ox_overpass._overpass_request
+
+
+class OverpassRemarkError(RuntimeError):
+    """Overpass answered with a runtime error remark: the answer is incomplete."""
+
+
+def _overpass_request_logged(data, **kwargs):
+    if REQUESTS.get('depth', 0) > 0:
+        # OSMnx repeats a request itself after HTTP 429 or 504 (calls _overpass_request again): same sub-query
+        REQUESTS['osmnx_repeats'] = REQUESTS.get('osmnx_repeats', 0) + 1
+        print(f"[{utc_now()}] Overpass: OSMnx repeats the request (after HTTP 429/504)", flush=True)
+        return _osmnx_overpass_request(data, **kwargs)
+    REQUESTS['current'] += 1
+    k = REQUESTS['current']
+    n = REQUESTS['planned']
+    label = f"sub-query {k} of {n}" if n else f"request {k}"
+    print(f"[{utc_now()}] Overpass {label}: start", flush=True)
+    t = time.time()
+    REQUESTS['depth'] = 1
+    try:
+        response = _osmnx_overpass_request(data, **kwargs)
+    except Exception:
+        REQUESTS['seconds'] += time.time() - t
+        REQUESTS['failed_request'] = label
+        print(f"[{utc_now()}] Overpass {label}: failed after {time.time() - t:.2f} s", flush=True)
+        raise
+    finally:
+        REQUESTS['depth'] = 0
+    REQUESTS['seconds'] += time.time() - t
+    print(f"[{utc_now()}] Overpass {label}: answer in {time.time() - t:.2f} s", flush=True)
+    remark = response.get('remark') if isinstance(response, dict) else None
+    if remark:
+        REQUESTS['remarks'].append(f"{label}: {remark}")
+        print(f"Overpass remark ({label}): {remark}", flush=True)
+        if 'runtime error' in str(remark).lower():
+            REQUESTS['failed_request'] = label
+            raise OverpassRemarkError(f"Overpass remark on {label}: {remark}")
+    REQUESTS['count'] += 1
+    elements = response.get("elements", [])
+    node_ids = {e["id"] for e in elements if e.get("type") == "node"}
+    bad_ways = {e["id"] for e in elements
+                if e.get("type") == "way" and any(nd not in node_ids for nd in e.get("nodes", []))}
+    if bad_ways:
+        print(f"Dropped {len(bad_ways)} way(s) that reference nodes missing from the "
+              f"Overpass response: {sorted(bad_ways)}")
+        response = dict(response)
+        response["elements"] = [e for e in elements
+                                if not (e.get("type") == "way" and e["id"] in bad_ways)]
+    return response
+
+
+_ox_overpass._overpass_request = _overpass_request_logged
+
+if hasattr(_ox_overpass, '_make_overpass_polygon_coord_strs'):
+    _original_coord_strs = _ox_overpass._make_overpass_polygon_coord_strs
+
+    def _coord_strs_counted(polygon):
+        result = _original_coord_strs(polygon)
+        REQUESTS['planned'] = len(result)
+        REQUESTS['current'] = 0
+        print(f"[{utc_now()}] OSMnx divided the query area into {len(result)} sub-queries", flush=True)
+        return result
+
+    _ox_overpass._make_overpass_polygon_coord_strs = _coord_strs_counted
+
+
+def error_info(exc, phase=None, extra=None):
+    """Error message, HTTP code (if any) and traceback of an exception"""
+    msg = str(exc)
+    code = None
+    resp = getattr(exc, 'response', None)
+    if resp is not None and getattr(resp, 'status_code', None) is not None:
+        code = int(resp.status_code)
+    else:
+        m = re.search(r'responded:?\s*(\d{3})', msg) or re.search(r'\b(4\d\d|5\d\d)\s+(Client|Server)?\s*Error', msg)
+        if m:
+            code = int(m.group(1))
+    info = {'time_utc': utc_now(), 'phase': phase, 'type': type(exc).__module__ + '.' + type(exc).__name__,
+            'message': msg[:5000], 'http_code': code,
+            'traceback': ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-20000:]}
+    if extra:
+        info.update(extra)
+    return info
+
+
+class RunSummary:
+    """run_summary.json: environment, settings, phases (UTC start/end, seconds), memory, graph, outcome, errors"""
+
+    def __init__(self, path, **fields):
+        self.path = path
+        self.t0 = time.time()
+        self.data = {
+            'start_utc': utc_now(),
+            'host': platform.node(),
+            'python': sys.version.split()[0],
+            'osmnx': ox.__version__,
+            'networkx': __import__('networkx').__version__,
+            'pandas': __import__('pandas').__version__,
+            'cpu_logical': os.cpu_count(),
+            'ram_total_gb': round(psutil.virtual_memory().total / 1024 ** 3, 1),
+            'load_average_before': list(os.getloadavg()),
+            'osmnx_settings': osmnx_settings(),
+            'phases': [],
+            'errors': [],
+            'outcome': None,
+        }
+        self.data.update(fields)
+        self._open = {}
+        self.write()
+
+    def phase_start(self, name):
+        self._open[name] = (time.time(), utc_now())
+        print(f"[{utc_now()}] Phase start: {name}", flush=True)
+
+    def phase_end(self, name, **extra):
+        t, start = self._open.pop(name)
+        rec = {'phase': name, 'start_utc': start, 'end_utc': utc_now(), 'seconds': round(time.time() - t, 3)}
+        rec.update(extra)
+        self.data['phases'].append(rec)
+        print(f"[{utc_now()}] Phase end: {name} ({rec['seconds']:.2f} s)", flush=True)
+        self.write()
+
+    def current_phase(self):
+        return next(iter(self._open), None)
+
+    def add_error(self, info):
+        self.data['errors'].append(info)
+        self.write()
+
+    def elapsed(self):
+        return round(time.time() - self.t0, 3)
+
+    def write(self):
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(self.data, f, indent=2, default=str)
+        os.replace(tmp, self.path)
+
+
+NUMERIC_DOUBLE_FIELDS = {'lat', 'lon', 'x', 'y', 'distance', 'length', 'street_count'}
+
+
+def build_header(columns, id_col=None, id_space=None, start_id_col=None, end_id_col=None,
+                 start_id_space=None, end_id_space=None):
+    headers = []
+    for col in columns:
+        if id_col and col == id_col:
+            headers.append(f'{col}:ID({id_space})' if id_space else 'id:ID')
+        elif start_id_col and col == start_id_col:
+            headers.append(f':START_ID({start_id_space})' if start_id_space else ':START_ID')
+        elif end_id_col and col == end_id_col:
+            headers.append(f':END_ID({end_id_space})' if end_id_space else ':END_ID')
+        elif col == 'edge_type':
+            headers.append(':TYPE')
+        elif col in NUMERIC_DOUBLE_FIELDS:
+            headers.append(f"{col}:DOUBLE")
+        else:
+            headers.append(f"{col}:STRING")
+    return headers
+
+
+def _clean_column(s):
+    if not (pd.api.types.is_object_dtype(s.dtype) or pd.api.types.is_string_dtype(s.dtype)):
+        return s
+    is_text = s.map(lambda v: isinstance(v, str))
+    if not is_text.any():
+        return s
+    s = s.copy()
+    s[is_text] = (s[is_text].str.replace('\n', ' ', regex=False).str.replace('\r', ' ', regex=False)
+                  .str.replace('"', "'", regex=False))
+    return s
+
+
+def _write(df, path, **header_kwargs):
+    header = build_header(list(df.columns), **header_kwargs)
+    out = pd.DataFrame({c: _clean_column(df[c]) for c in df.columns})
+    with open(path, 'w', newline='') as f:
+        f.write(','.join(header) + '\n')
+    out.to_csv(path, mode='a', index=False, header=False)
+    return len(out)
+
+
+def write_nodes(nodes_df, path):
+    """nodes_df must contain the column osmnode_id"""
+    cols = ['osmnode_id'] + [c for c in nodes_df.columns if c != 'osmnode_id']
+    return _write(nodes_df[cols], path, id_col='osmnode_id', id_space='RoadJunction')
+
+
+def write_rels(rels_df, path):
+    """rels_df must contain the columns source_id and target_id; the relationship type is ROUTE"""
+    cols = ['source_id', 'target_id'] + [c for c in rels_df.columns if c not in ('source_id', 'target_id', 'edge_type')]
+    df = rels_df[cols].copy()
+    df['edge_type'] = 'ROUTE'
+    return _write(df, path, start_id_col='source_id', end_id_col='target_id',
+                  start_id_space='RoadJunction', end_id_space='RoadJunction')
+
 
 ox.settings.use_cache = False
 
@@ -136,8 +361,20 @@ class LargeAreaGraphGenerator:
         self.overpass_memory = overpass_memory
         self.max_retries = max_retries
         self.retry_pause = retry_pause
+        self.round = 'first pass'
+        self.cell_errors = []
+        self.failed_sections = []
+        self.summary = None
         if not os.path.exists(self.import_folder_path):
             os.makedirs(self.import_folder_path)
+
+    def __getstate__(self):
+        """Sent to the worker processes without the run summary and the lists of the main process"""
+        state = self.__dict__.copy()
+        state['summary'] = None
+        state['cell_errors'] = []
+        state['cell_timings'] = []
+        return state
 
     def get_processed_sections(self):
         """Read or create a file to track processed section numbers"""
@@ -419,6 +656,8 @@ class LargeAreaGraphGenerator:
                                                  total_distance_km, area_size_km, overlap_km)
         t_phase_start = time.time()
         PHASE[0] = 'download'
+        if self.summary:
+            self.summary.phase_start('download and construction of the cells')
         cpu0 = psutil.Process(os.getpid()).cpu_times()
 
         processed_sections = self.get_processed_sections()
@@ -449,31 +688,35 @@ class LargeAreaGraphGenerator:
                 task_by_section = {task[3]: task for task in tasks}
                 pending_tasks = tasks
                 failed_sections = []
-                for attempt in range(self.max_retries + 1):
+                for round_name in ('first pass', 'final retry of the skipped cells'):
+                    self.round = round_name
                     failed_sections = []
+                    print(f"\n[{utc_now()}] {round_name}: {len(pending_tasks)} sections")
                     with Pool(processes=available_cores) as pool:
-                        for section_num, result in pool.imap_unordered(self._process_section_star, pending_tasks):
+                        for section_num, result, errors in pool.imap_unordered(self._process_section_star,
+                                                                               pending_tasks):
+                            self.cell_errors.extend(errors)
                             if result is None:
                                 failed_sections.append(section_num)
+                                print(f"Section {section_num} skipped after {len(errors)} failed attempts")
                                 continue
                             nodes_csv_name, rels_csv_name, timing = result
+                            timing['attempts'] = len(errors) + 1
                             self.cell_timings.append(timing)
                             nodes_csv_files.append(nodes_csv_name)
                             rels_csv_files.append(rels_csv_name)
                             self.save_processed_section(section_num)
                             print(f"Section {section_num} marked as complete")
-
+                    self.write_cell_errors()
                     if not failed_sections:
                         break
-                    if attempt < self.max_retries:
-                        print(f"\n{len(failed_sections)} sections failed: {sorted(failed_sections)}. "
-                              f"Retry {attempt + 1}/{self.max_retries} in {self.retry_pause} seconds...")
-                        time.sleep(self.retry_pause)
-                        pending_tasks = [task_by_section[s] for s in failed_sections]
+                    print(f"\n{len(failed_sections)} sections skipped in the {round_name}: {sorted(failed_sections)}")
+                    pending_tasks = [task_by_section[s] for s in sorted(failed_sections)]
 
+                self.failed_sections = sorted(failed_sections)
                 if failed_sections:
-                    raise RuntimeError(f"{len(failed_sections)} sections failed after {self.max_retries} retries: "
-                                       f"{sorted(failed_sections)}. Run the script again to retry only these sections.")
+                    raise RuntimeError(f"{len(failed_sections)} sections still failed after the final retry: "
+                                       f"{sorted(failed_sections)}. The run stops before the merge.")
                         
             except Exception as e:
                 print(f"\n=== Graph generation interrupted ===")
@@ -488,6 +731,10 @@ class LargeAreaGraphGenerator:
         self.download_cpu = sum(cpu1[:4]) - sum(cpu0[:4])
         self.download_wall = t_download_end - t_phase_start
         PHASE[0] = 'merge'
+        if self.summary:
+            self.summary.phase_end('download and construction of the cells', cells=len(grid_points),
+                                   failed_attempts=len(self.cell_errors))
+            self.summary.phase_start('merge, deduplication and boundary filter')
         print(f"\nPhase time - download and processing of the sections: {t_download_end - t_phase_start:.2f} seconds")
         print(f"\n--- Merging all CSV files ---")
         section_order = lambda f: int(f.split('_')[1].split('.')[0])
@@ -499,12 +746,17 @@ class LargeAreaGraphGenerator:
         )
         t_merge_end = time.time()
         PHASE[0] = 'largest_component'
+        if self.summary:
+            self.summary.phase_end('merge, deduplication and boundary filter')
+            self.summary.phase_start('largest component and writing the final CSV files (neo4j-admin format)')
         print(f"Phase time - merge, deduplication and boundary filter: {t_merge_end - t_download_end:.2f} seconds")
 
         print(f"\n--- Validating connected components ---")
         nodes_csv, rels_csv = self.validate_connected_component(merged_nodes, merged_rels)
         print(f"Phase time - largest connected component and connectivity report: {time.time() - t_merge_end:.2f} seconds")
         PHASE[0] = 'end'
+        if self.summary:
+            self.summary.phase_end('largest component and writing the final CSV files (neo4j-admin format)')
 
         print(f"\nfullgraph_nodes.csv and fullgraph_rels.csv completed successfully!")
         print(f"Nodes CSV: {nodes_csv}")
@@ -572,10 +824,18 @@ class LargeAreaGraphGenerator:
 
         t_write = time.time()
         nodes_csv, rels_csv = "fullgraph_nodes.csv", "fullgraph_rels.csv"
-        nodes_df.to_csv(os.path.join(self.import_folder_path, nodes_csv), index=False)
-        rels_df.to_csv(os.path.join(self.import_folder_path, rels_csv), index=False)
+        self.final_counts = (write_nodes(nodes_df, os.path.join(self.import_folder_path, nodes_csv)),
+                             write_rels(rels_df, os.path.join(self.import_folder_path, rels_csv)))
         self.substeps['largest component: writing the final CSV files'] = time.time() - t_write
         return nodes_csv, rels_csv
+
+    def write_cell_errors(self):
+        """All errors of the cells: time, section, attempt, round, process, type, HTTP code, message, traceback"""
+        keys = ['time_utc', 'section', 'attempt', 'round', 'pid', 'phase', 'type', 'http_code', 'message', 'traceback']
+        with open(os.path.join(self.import_folder_path, 'cell_errors.csv'), 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=keys, extrasaction='ignore')
+            w.writeheader()
+            w.writerows(self.cell_errors)
 
     def write_diagnostics(self, samples, workers_used):
         """Write cell_timings.csv and diagnostics.txt (measurements that explain the run time)"""
@@ -640,15 +900,24 @@ class LargeAreaGraphGenerator:
     def process_section_wrapper(self, lat: float, lon: float, distance_km: float,
                                 section_num: int, center_lat: float, center_lon: float,
                                 total_distance_km: float) -> Tuple[int, Tuple[str, str]]:
-        """Wrapper function for parallel processing"""
-        try:
-            print(f"\n--- Processing section {section_num} ---")
-            result = self.process_single_section(lat, lon, distance_km, section_num, 
-                                                 center_lat, center_lon, total_distance_km)
-            return (section_num, result)
-        except Exception as e:
-            print(f"Error processing section {section_num}: {e}")
-            return (section_num, None)
+        """Wrapper function for parallel processing: the cell is retried up to max_retries times; every error is
+        returned to the main process (section_num, result or None, list of errors)"""
+        errors = []
+        for attempt in range(self.max_retries + 1):
+            try:
+                print(f"\n--- Processing section {section_num} (attempt {attempt + 1}) ---")
+                result = self.process_single_section(lat, lon, distance_km, section_num,
+                                                     center_lat, center_lon, total_distance_km)
+                return (section_num, result, errors)
+            except Exception as e:
+                info = error_info(e, phase='download and construction of the cell',
+                                     extra={'section': section_num, 'attempt': attempt + 1, 'round': self.round,
+                                            'pid': os.getpid()})
+                errors.append(info)
+                print(f"Error processing section {section_num} (attempt {attempt + 1}): {e}")
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_pause)
+        return (section_num, None, errors)
 
     def _process_section_star(self, task):
         return self.process_section_wrapper(*task)
@@ -660,6 +929,7 @@ def add_options():
     parser.add_argument('--longitude', '-y', dest='lon', type=float, required=True)
     parser.add_argument('--distance', '-d', dest='dist', type=float, required=True)
     parser.add_argument('--output', '-o', dest='output', type=str, required=True)
+    parser.add_argument('--area', dest='area', type=str, default=None, help='name of the study area (log)')
     parser.add_argument('--overpass-url', '-u', dest='overpass_url', type=str, default=None,
                         help='Overpass API URL, e.g. a local instance (default: public server)')
     parser.add_argument('--overpass-timeout', dest='overpass_timeout', type=int, default=None,
@@ -667,9 +937,10 @@ def add_options():
     parser.add_argument('--overpass-memory', dest='overpass_memory', type=int, default=None,
                         help='Overpass query memory limit in MB (default: server default)')
     parser.add_argument('--max-retries', dest='max_retries', type=int, default=10,
-                        help='Automatic retry rounds for failed sections (default: 10)')
+                        help='Retries of a failed cell (default: 10); a cell that still fails is skipped and '
+                             'tried again after the other cells, before the merge')
     parser.add_argument('--retry-pause', dest='retry_pause', type=int, default=5,
-                        help='Seconds to wait before each retry round (default: 5)')
+                        help='Seconds to wait before each retry of a cell (default: 5)')
     parser.add_argument('--workers', '-w', dest='workers', type=int, default=None,
                         help='Number of parallel processes (default: all CPU cores)')
     return parser
@@ -711,19 +982,30 @@ def main(args=None):
     options = argParser.parse_args(args=args)
 
     area_size_km, overlap_km = get_user_input()
-    construction_start = time.time()
     os.makedirs(options.output, exist_ok=True)
+    use_overpass_server(options.overpass_url, options.overpass_timeout, options.overpass_memory)
+    workers_used = options.workers if options.workers else cpu_count()
+    summary = RunSummary(os.path.join(options.output, 'run_summary.json'),
+                            area=options.area, strategy='cell-based', processes=workers_used,
+                            data_source='local Overpass' if options.overpass_url else 'public Overpass',
+                            storage='networkx', overpass_endpoint=options.overpass_url or ox.settings.overpass_url,
+                            center=[options.lat, options.lon], distance_km=options.dist,
+                            cell_size_km=area_size_km, overlap_km=overlap_km,
+                            max_retries=options.max_retries, retry_pause_s=options.retry_pause)
+    print(f"OSMnx settings: {summary.data['osmnx_settings']}", flush=True)
+    construction_start = time.time()
+    summary.data['total_start_utc'] = utc_now()
     print(f"Load average before the run (1, 5, 15 min): {os.getloadavg()}")
     stop_mem, peak_mem, samples, write_samples = start_memory_monitor(
         samples_path=os.path.join(options.output, 'monitor_samples.csv'))
 
-    use_overpass_server(options.overpass_url, options.overpass_timeout, options.overpass_memory)
     generator = LargeAreaGraphGenerator(options.output, overpass_url=options.overpass_url,
                                         overpass_timeout=options.overpass_timeout,
                                         overpass_memory=options.overpass_memory,
                                         max_retries=options.max_retries,
                                         retry_pause=options.retry_pause,
                                         workers=options.workers)
+    generator.summary = summary
 
     try:
         generator.generate_large_area_graph(
@@ -734,11 +1016,29 @@ def main(args=None):
             overlap_km=overlap_km
         )
 
-    except Exception as e:
+    except BaseException as e:
+        failed_after = time.time() - construction_start
+        stop_mem.set()
         print(f"Error during graph generation: {e}")
+        generator.write_cell_errors()
+        summary.add_error(error_info(e, phase=summary.current_phase(),
+                                        extra={'failed_after_seconds': round(failed_after, 3)}))
+        summary.data.update({'outcome': 'F', 'failed_after_seconds': round(failed_after, 3),
+                             'failed_sections': generator.failed_sections,
+                             'failed_cell_attempts': len(generator.cell_errors),
+                             'python_peak_largest_process_gb': round(peak_mem[1] / 1024 ** 3, 3),
+                             'python_peak_all_processes_gb': round(peak_mem[0] / 1024 ** 3, 3),
+                             'end_utc': utc_now()})
+        summary.write()
+        write_samples()
+        print(f"\nRUN FAILED after {failed_after:.2f} s")
         raise
 
     end_time = time.time()
+    summary.data.update({'outcome': 'C', 'total_seconds': round(end_time - construction_start, 3),
+                         'total_end_utc': utc_now(), 'bulk_import_included': False,
+                         'failed_cell_attempts': len(generator.cell_errors),
+                         'cells_with_retries': sorted({e['section'] for e in generator.cell_errors})})
     elapsed = end_time - start_time
     print(f"\nTotal execution time: {elapsed:.2f} seconds")
     stop_mem.set()
@@ -747,6 +1047,18 @@ def main(args=None):
     print(f"Peak memory (largest single process): {peak_mem[1] / 1024**3:.2f} GB")
     write_samples()
     generator.write_diagnostics(samples, options.workers if options.workers else cpu_count())
+    report = {}
+    with open(os.path.join(options.output, 'connectivity_report.txt')) as f:
+        for line in f:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                report[k.strip()] = v.strip()
+    summary.data.update({'python_peak_largest_process_gb': round(peak_mem[1] / 1024 ** 3, 3),
+                         'python_peak_all_processes_gb': round(peak_mem[0] / 1024 ** 3, 3),
+                         'graph': {'nodes': generator.final_counts[0], 'edges': generator.final_counts[1],
+                                   'connectivity_report': report},
+                         'end_utc': utc_now()})
+    summary.write()
     return 0
 
 
