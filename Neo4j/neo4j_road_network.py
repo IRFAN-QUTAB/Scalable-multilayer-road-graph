@@ -1,5 +1,6 @@
 import osmnx as ox
 import argparse
+import csv
 from neo4j import GraphDatabase
 import os
 import time
@@ -9,6 +10,287 @@ from typing import List, Tuple
 import networkx as nx
 import threading
 import psutil
+import datetime
+import json
+import platform
+import re
+import subprocess
+import sys
+import traceback
+from osmnx import _overpass as _ox_overpass
+
+
+ox.settings.use_cache = False
+ox.settings.log_console = True
+
+HIGHWAY_REGEX = "motorway|trunk|primary|secondary|tertiary|residential|unclassified|service"
+CUSTOM_FILTER = f'["highway"~"{HIGHWAY_REGEX}"]'
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+
+
+def osmnx_settings():
+    names = ['overpass_url', 'overpass_rate_limit', 'requests_timeout', 'overpass_memory', 'max_query_area_size',
+             'overpass_settings', 'use_cache', 'log_console', 'requests_kwargs', 'http_user_agent']
+    return {n: repr(getattr(ox.settings, n, 'n/a')) for n in names}
+
+
+REQUESTS = {'count': 0, 'seconds': 0.0, 'planned': None, 'current': 0, 'remarks': []}
+_osmnx_overpass_request = _ox_overpass._overpass_request
+
+
+class OverpassRemarkError(RuntimeError):
+    """Overpass answered with a runtime error remark: the answer is incomplete."""
+
+
+def _overpass_request_logged(data, **kwargs):
+    if REQUESTS.get('depth', 0) > 0:
+        # OSMnx repeats a request itself after HTTP 429 or 504 (calls _overpass_request again): same sub-query
+        REQUESTS['osmnx_repeats'] = REQUESTS.get('osmnx_repeats', 0) + 1
+        print(f"[{utc_now()}] Overpass: OSMnx repeats the request (after HTTP 429/504)", flush=True)
+        return _osmnx_overpass_request(data, **kwargs)
+    REQUESTS['current'] += 1
+    k = REQUESTS['current']
+    n = REQUESTS['planned']
+    label = f"sub-query {k} of {n}" if n else f"request {k}"
+    print(f"[{utc_now()}] Overpass {label}: start", flush=True)
+    t = time.time()
+    REQUESTS['depth'] = 1
+    try:
+        response = _osmnx_overpass_request(data, **kwargs)
+    except Exception:
+        REQUESTS['seconds'] += time.time() - t
+        REQUESTS['failed_request'] = label
+        print(f"[{utc_now()}] Overpass {label}: failed after {time.time() - t:.2f} s", flush=True)
+        raise
+    finally:
+        REQUESTS['depth'] = 0
+    REQUESTS['seconds'] += time.time() - t
+    print(f"[{utc_now()}] Overpass {label}: answer in {time.time() - t:.2f} s", flush=True)
+    remark = response.get('remark') if isinstance(response, dict) else None
+    if remark:
+        REQUESTS['remarks'].append(f"{label}: {remark}")
+        print(f"Overpass remark ({label}): {remark}", flush=True)
+        if 'runtime error' in str(remark).lower():
+            REQUESTS['failed_request'] = label
+            raise OverpassRemarkError(f"Overpass remark on {label}: {remark}")
+    REQUESTS['count'] += 1
+    elements = response.get("elements", [])
+    node_ids = {e["id"] for e in elements if e.get("type") == "node"}
+    bad_ways = {e["id"] for e in elements
+                if e.get("type") == "way" and any(nd not in node_ids for nd in e.get("nodes", []))}
+    if bad_ways:
+        print(f"Dropped {len(bad_ways)} way(s) that reference nodes missing from the "
+              f"Overpass response: {sorted(bad_ways)}")
+        response = dict(response)
+        response["elements"] = [e for e in elements
+                                if not (e.get("type") == "way" and e["id"] in bad_ways)]
+    return response
+
+
+_ox_overpass._overpass_request = _overpass_request_logged
+
+if hasattr(_ox_overpass, '_make_overpass_polygon_coord_strs'):
+    _original_coord_strs = _ox_overpass._make_overpass_polygon_coord_strs
+
+    def _coord_strs_counted(polygon):
+        result = _original_coord_strs(polygon)
+        REQUESTS['planned'] = len(result)
+        REQUESTS['current'] = 0
+        print(f"[{utc_now()}] OSMnx divided the query area into {len(result)} sub-queries", flush=True)
+        return result
+
+    _ox_overpass._make_overpass_polygon_coord_strs = _coord_strs_counted
+
+
+def error_info(exc, phase=None, extra=None):
+    """Error message, HTTP code (if any) and traceback of an exception"""
+    msg = str(exc)
+    code = None
+    resp = getattr(exc, 'response', None)
+    if resp is not None and getattr(resp, 'status_code', None) is not None:
+        code = int(resp.status_code)
+    else:
+        m = re.search(r'responded:?\s*(\d{3})', msg) or re.search(r'\b(4\d\d|5\d\d)\s+(Client|Server)?\s*Error', msg)
+        if m:
+            code = int(m.group(1))
+    info = {'time_utc': utc_now(), 'phase': phase, 'type': type(exc).__module__ + '.' + type(exc).__name__,
+            'message': msg[:5000], 'http_code': code,
+            'traceback': ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-20000:]}
+    if extra:
+        info.update(extra)
+    return info
+
+
+def _docker(args):
+    return subprocess.run(['docker'] + args, capture_output=True, text=True, timeout=60)
+
+
+class ContainerMemoryMonitor:
+    """Peak memory of a Docker container (as shown by docker stats: usage minus inactive file cache), sampled
+    every second from the cgroup files, or with docker stats if the cgroup files cannot be read."""
+
+    def __init__(self, container, interval=1.0):
+        self.container = container
+        self.peak = 0
+        self.samples = 0
+        self.method = None
+        self.cgroup = self._find_cgroup()
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, args=(interval,), daemon=True)
+        self._t.start()
+
+    def _find_cgroup(self):
+        try:
+            cid = _docker(['inspect', '-f', '{{.Id}}', self.container]).stdout.strip()
+        except Exception:
+            return None
+        if not cid:
+            return None
+        for d in [f'/sys/fs/cgroup/system.slice/docker-{cid}.scope', f'/sys/fs/cgroup/docker/{cid}',
+                  f'/sys/fs/cgroup/memory/docker/{cid}', f'/sys/fs/cgroup/memory/system.slice/docker-{cid}.scope']:
+            if os.path.isdir(d):
+                return d
+        return None
+
+    @staticmethod
+    def _stat(path, key):
+        with open(path) as f:
+            for line in f:
+                k, v = line.split()[:2]
+                if k == key:
+                    return int(v)
+        return 0
+
+    def _read_cgroup(self):
+        d = self.cgroup
+        if os.path.exists(os.path.join(d, 'memory.current')):
+            usage = int(open(os.path.join(d, 'memory.current')).read())
+            return usage - self._stat(os.path.join(d, 'memory.stat'), 'inactive_file'), 'cgroup v2'
+        usage = int(open(os.path.join(d, 'memory.usage_in_bytes')).read())
+        return usage - self._stat(os.path.join(d, 'memory.stat'), 'total_inactive_file'), 'cgroup v1'
+
+    def _read_docker_stats(self):
+        out = _docker(['stats', '--no-stream', '--format', '{{.MemUsage}}', self.container]).stdout.strip()
+        m = re.match(r'([\d.]+)\s*([KMGT]?i?B)', out)
+        if not m:
+            return None, 'docker stats'
+        mult = {'B': 1, 'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3, 'TiB': 1024 ** 4,
+                'kB': 1000, 'KB': 1000, 'MB': 1000 ** 2, 'GB': 1000 ** 3, 'TB': 1000 ** 4}
+        return int(float(m.group(1)) * mult.get(m.group(2), 1)), 'docker stats'
+
+    def _run(self, interval):
+        while not self._stop.is_set():
+            value = None
+            try:
+                if self.cgroup:
+                    value, self.method = self._read_cgroup()
+            except Exception:
+                self.cgroup = None
+            if value is None:
+                try:
+                    value, self.method = self._read_docker_stats()
+                except Exception:
+                    value = None
+            if value is not None:
+                self.peak = max(self.peak, value)
+                self.samples += 1
+            self._stop.wait(interval)
+
+    def stop(self):
+        self._stop.set()
+        self._t.join(timeout=10)
+        return {'neo4j_container': self.container, 'neo4j_container_peak_gb': round(self.peak / 1024 ** 3, 3),
+                'neo4j_memory_method': self.method, 'neo4j_memory_samples': self.samples}
+
+
+def neo4j_environment(driver, container):
+    """Neo4j version, edition, APOC version, memory settings (from the server and from the container)"""
+    info = {}
+    try:
+        with driver.session() as s:
+            rows = s.run("CALL dbms.components() YIELD name, versions, edition "
+                         "RETURN name, versions, edition").values()
+            info['neo4j_components'] = [[r[0], r[1], r[2]] for r in rows]
+            try:
+                info['apoc_version'] = s.run("RETURN apoc.version()").single()[0]
+            except Exception as e:
+                info['apoc_version'] = f'n/a ({e})'
+            try:
+                rows = s.run("SHOW SETTINGS YIELD name, value WHERE name STARTS WITH 'server.memory' "
+                             "OR name STARTS WITH 'db.memory' OR name = 'server.directories.import' "
+                             "RETURN name, value").values()
+                info['neo4j_settings'] = {r[0]: r[1] for r in rows}
+            except Exception as e:
+                info['neo4j_settings'] = f'n/a ({e})'
+    except Exception as e:
+        info['neo4j_error'] = str(e)
+    if container:
+        try:
+            info['docker_image'] = _docker(['inspect', '-f', '{{.Config.Image}}', container]).stdout.strip()
+            env = _docker(['inspect', '-f', '{{range .Config.Env}}{{println .}}{{end}}', container]).stdout
+            info['docker_memory_env'] = [e for e in env.splitlines()
+                                         if 'memory' in e.lower() or 'heap' in e.lower() or 'pagecache' in e.lower()]
+        except Exception as e:
+            info['docker_error'] = str(e)
+    return info
+
+
+class RunSummary:
+    """run_summary.json: environment, settings, phases (UTC start/end, seconds), memory, graph, outcome, errors"""
+
+    def __init__(self, path, **fields):
+        self.path = path
+        self.t0 = time.time()
+        self.data = {
+            'start_utc': utc_now(),
+            'host': platform.node(),
+            'python': sys.version.split()[0],
+            'osmnx': ox.__version__,
+            'networkx': __import__('networkx').__version__,
+            'pandas': __import__('pandas').__version__,
+            'cpu_logical': os.cpu_count(),
+            'ram_total_gb': round(psutil.virtual_memory().total / 1024 ** 3, 1),
+            'load_average_before': list(os.getloadavg()),
+            'osmnx_settings': osmnx_settings(),
+            'phases': [],
+            'errors': [],
+            'outcome': None,
+        }
+        self.data.update(fields)
+        self._open = {}
+        self.write()
+
+    def phase_start(self, name):
+        self._open[name] = (time.time(), utc_now())
+        print(f"[{utc_now()}] Phase start: {name}", flush=True)
+
+    def phase_end(self, name, **extra):
+        t, start = self._open.pop(name)
+        rec = {'phase': name, 'start_utc': start, 'end_utc': utc_now(), 'seconds': round(time.time() - t, 3)}
+        rec.update(extra)
+        self.data['phases'].append(rec)
+        print(f"[{utc_now()}] Phase end: {name} ({rec['seconds']:.2f} s)", flush=True)
+        self.write()
+
+    def current_phase(self):
+        return next(iter(self._open), None)
+
+    def add_error(self, info):
+        self.data['errors'].append(info)
+        self.write()
+
+    def elapsed(self):
+        return round(time.time() - self.t0, 3)
+
+    def write(self):
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(self.data, f, indent=2, default=str)
+        os.replace(tmp, self.path)
+
 
 ox.settings.use_cache = False
 
@@ -424,6 +706,20 @@ class LargeAreaGraphGenerator:
         self.overpass_memory = overpass_memory
         self.max_retries = max_retries
         self.retry_pause = retry_pause
+        self.cell_errors = []
+        self.failed_sections = []
+        self.summary = None
+        self.results_dir = None
+
+    def write_cell_errors(self):
+        """All errors of the cells: time, section, attempt, round, type, HTTP code, message, traceback"""
+        if not self.results_dir:
+            return
+        keys = ['time_utc', 'section', 'attempt', 'round', 'phase', 'type', 'http_code', 'message', 'traceback']
+        with open(os.path.join(self.results_dir, 'cell_errors.csv'), 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=keys, extrasaction='ignore')
+            w.writeheader()
+            w.writerows(self.cell_errors)
 
     def get_import_folder_path(self):
         """Get the Neo4j import folder path"""
@@ -547,13 +843,11 @@ class LargeAreaGraphGenerator:
         self.greeter.clear_database()
 
         print(f"Importing {graph_name} to Neo4j...")
-        self.greeter.generate_spatial_layer()
         self.greeter.creation_graph(graphml_filename)
         self.greeter.set_label()
         self.greeter.set_location()
         self.greeter.set_distance()
         self.greeter.mark_driveable_roadjunctions()
-        self.greeter.import_nodes_in_spatial_layer()
 
         print(f"Exporting {graph_name} to {nodes_csv_name} and {rels_csv_name}...")
         nodes_data, rels_data = self.greeter.export_to_csv(nodes_csv_name, rels_csv_name, center_lat, center_lon, total_distance_km)
@@ -718,6 +1012,8 @@ class LargeAreaGraphGenerator:
         grid_points = self.calculate_grid_points(center_lat, center_lon,
                                                  total_distance_km, area_size_km, overlap_km)
         t_phase_start = time.time()
+        if self.summary:
+            self.summary.phase_start('download, Neo4j import and export of the cells')
 
         processed_sections = self.get_processed_sections()
         print(f"Found {len(processed_sections)} previously processed sections: {processed_sections}")
@@ -738,16 +1034,29 @@ class LargeAreaGraphGenerator:
                 pending.append((i, lat, lon))
 
             failed = []
-            for attempt in range(self.max_retries + 1):
+            for round_name in ('first pass', 'final retry of the skipped cells'):
                 failed = []
+                print(f"\n[{utc_now()}] {round_name}: {len(pending)} sections")
                 for i, lat, lon in pending:
-                    print(f"\n--- Processing section {i}/{len(grid_points)} ---")
-                    try:
-                        nodes_csv_filename, rels_csv_filename = self.process_single_section(
-                            lat, lon, area_size_km / 2 + 0.01, i, center_lat, center_lon, total_distance_km
-                        )
-                    except Exception as e:
-                        print(f"Error processing section {i}: {e}")
+                    done = False
+                    for attempt in range(self.max_retries + 1):
+                        print(f"\n--- Processing section {i}/{len(grid_points)} (attempt {attempt + 1}) ---")
+                        try:
+                            nodes_csv_filename, rels_csv_filename = self.process_single_section(
+                                lat, lon, area_size_km / 2 + 0.01, i, center_lat, center_lon, total_distance_km
+                            )
+                            done = True
+                            break
+                        except Exception as e:
+                            print(f"Error processing section {i} (attempt {attempt + 1}): {e}")
+                            self.cell_errors.append(error_info(
+                                e, phase='download, Neo4j import and export of the cell',
+                                extra={'section': i, 'attempt': attempt + 1, 'round': round_name}))
+                            self.write_cell_errors()
+                            if attempt < self.max_retries:
+                                time.sleep(self.retry_pause)
+                    if not done:
+                        print(f"Section {i} skipped after {self.max_retries + 1} failed attempts")
                         failed.append((i, lat, lon))
                         continue
                     nodes_csv_files.append(nodes_csv_filename)
@@ -756,23 +1065,27 @@ class LargeAreaGraphGenerator:
 
                 if not failed:
                     break
-                if attempt < self.max_retries:
-                    print(f"\n{len(failed)} sections failed: {sorted(f[0] for f in failed)}. "
-                          f"Retry {attempt + 1}/{self.max_retries} in {self.retry_pause} seconds...")
-                    time.sleep(self.retry_pause)
-                    pending = failed
+                print(f"\n{len(failed)} sections skipped in the {round_name}: {sorted(f[0] for f in failed)}")
+                pending = failed
 
+            self.failed_sections = sorted(f[0] for f in failed)
             if failed:
-                raise RuntimeError(f"{len(failed)} sections failed after {self.max_retries} retries: "
-                                   f"{sorted(f[0] for f in failed)}. Run the script again to retry only these sections.")
+                raise RuntimeError(f"{len(failed)} sections still failed after the final retry: "
+                                   f"{self.failed_sections}. The run stops before the merge.")
 
             t_download_end = time.time()
+            if self.summary:
+                self.summary.phase_end('download, Neo4j import and export of the cells', cells=len(grid_points),
+                                       failed_attempts=len(self.cell_errors))
+                self.summary.phase_start('merge, deduplication, largest component and CSV files (neo4j-admin format)')
             print(f"\nPhase time - download, Neo4j import and export of the sections: {t_download_end - t_phase_start:.2f} seconds")
             print(f"\n--- Merging all CSV files ---")
             section_order = lambda f: int(f.split('_')[1].split('.')[0])
             nodes_csv_files.sort(key=section_order)
             rels_csv_files.sort(key=section_order)
             nodes_csv, rels_csv = self.merge_csv_files(nodes_csv_files, rels_csv_files)
+            if self.summary:
+                self.summary.phase_end('merge, deduplication, largest component and CSV files (neo4j-admin format)')
             print(f"Phase time - merge, deduplication, largest connected component and CSV headers: {time.time() - t_download_end:.2f} seconds")
 
             print(f"\nfullgraph_nodes.csv and fullgraph_rels.csv completed successfully!")
@@ -798,7 +1111,13 @@ def add_options():
     parser.add_argument('--distance', '-d', dest='dist', type=float, required=True)
     parser.add_argument('--neo4jURL', '-n', dest='neo4jURL', type=str, required=True)
     parser.add_argument('--neo4juser', '-u', dest='neo4juser', type=str, required=True)
-    parser.add_argument('--neo4jpwd', '-p', dest='neo4jpwd', type=str, required=True)
+    parser.add_argument('--neo4jpwd', '-p', dest='neo4jpwd', type=str, default=None,
+                        help='default: environment variable NEO4J_PASSWORD')
+    parser.add_argument('--area', dest='area', type=str, required=True, help='name of the study area (log)')
+    parser.add_argument('--results-dir', dest='results_dir', type=str, required=True,
+                        help='folder for run_summary.json and cell_errors.csv')
+    parser.add_argument('--neo4j-container', dest='neo4j_container', type=str, default=None,
+                        help='Docker container of Neo4j (memory of the server)')
     parser.add_argument('--import-folder', dest='import_folder', type=str,
                         default="/var/lib/neo4j/import/",
                         help='Neo4j import folder (GraphML and CSV files are written here)')
@@ -809,9 +1128,10 @@ def add_options():
     parser.add_argument('--overpass-memory', dest='overpass_memory', type=int, default=None,
                         help='Overpass query memory limit in MB (default: server default)')
     parser.add_argument('--max-retries', dest='max_retries', type=int, default=10,
-                        help='Automatic retry rounds for failed sections (default: 10)')
+                        help='Retries of a failed cell (default: 10); a cell that still fails is skipped and '
+                             'tried again after the other cells, before the merge')
     parser.add_argument('--retry-pause', dest='retry_pause', type=int, default=5,
-                        help='Seconds to wait before each retry round (default: 5)')
+                        help='Seconds to wait before each retry of a cell (default: 5)')
     return parser
 
 
@@ -851,17 +1171,35 @@ def main(args=None):
     options = argParser.parse_args(args=args)
 
     area_size_km, overlap_km = get_user_input()
+    password = options.neo4jpwd or os.environ.get('NEO4J_PASSWORD')
+    if not password:
+        argParser.error('give the Neo4j password with --neo4jpwd or the environment variable NEO4J_PASSWORD')
+    os.makedirs(options.results_dir, exist_ok=True)
+    use_overpass_server(options.overpass_url, options.overpass_timeout, options.overpass_memory)
+    greeter = App(options.neo4jURL, options.neo4juser, password)
+    summary = RunSummary(os.path.join(options.results_dir, 'run_summary.json'),
+                            area=options.area, strategy='cell-based', processes=1,
+                            data_source='local Overpass' if options.overpass_url else 'public Overpass',
+                            storage='neo4j', overpass_endpoint=options.overpass_url or ox.settings.overpass_url,
+                            center=[options.lat, options.lon], distance_km=options.dist,
+                            cell_size_km=area_size_km, overlap_km=overlap_km,
+                            max_retries=options.max_retries, retry_pause_s=options.retry_pause,
+                            neo4j=neo4j_environment(greeter.driver, options.neo4j_container))
+    print(f"OSMnx settings: {summary.data['osmnx_settings']}", flush=True)
+    print(f"Neo4j: {summary.data['neo4j']}", flush=True)
+    cmon = ContainerMemoryMonitor(options.neo4j_container) if options.neo4j_container else None
     construction_start = time.time()
+    summary.data['total_start_utc'] = utc_now()
     stop_mem, peak_mem = start_memory_monitor()
 
-    use_overpass_server(options.overpass_url, options.overpass_timeout, options.overpass_memory)
-    greeter = App(options.neo4jURL, options.neo4juser, options.neo4jpwd)
     generator = LargeAreaGraphGenerator(greeter, import_folder_path=options.import_folder,
                                         overpass_url=options.overpass_url,
                                         overpass_timeout=options.overpass_timeout,
                                         overpass_memory=options.overpass_memory,
                                         max_retries=options.max_retries,
                                         retry_pause=options.retry_pause)
+    generator.summary = summary
+    generator.results_dir = options.results_dir
 
     try:
         generator.generate_large_area_graph(
@@ -872,18 +1210,51 @@ def main(args=None):
             overlap_km=overlap_km
         )
 
-    except Exception as e:
+    except BaseException as e:
+        failed_after = time.time() - construction_start
+        stop_mem.set()
         print(f"Error during graph generation: {e}")
+        generator.write_cell_errors()
+        summary.add_error(error_info(e, phase=summary.current_phase(),
+                                        extra={'failed_after_seconds': round(failed_after, 3)}))
+        summary.data.update({'outcome': 'F', 'failed_after_seconds': round(failed_after, 3),
+                             'failed_sections': generator.failed_sections,
+                             'failed_cell_attempts': len(generator.cell_errors),
+                             'python_peak_largest_process_gb': round(peak_mem[1] / 1024 ** 3, 3),
+                             'end_utc': utc_now()})
+        if cmon:
+            summary.data.update(cmon.stop())
+        summary.write()
+        print(f"\nRUN FAILED after {failed_after:.2f} s")
         raise
     finally:
        greeter.close()
 
     end_time = time.time()
+    summary.data.update({'outcome': 'C', 'total_seconds': round(end_time - construction_start, 3),
+                         'total_end_utc': utc_now(), 'bulk_import_included': False,
+                         'failed_cell_attempts': len(generator.cell_errors),
+                         'cells_with_retries': sorted({e['section'] for e in generator.cell_errors})})
     elapsed = end_time - start_time
     print(f"\nTotal execution time: {elapsed:.2f} seconds")
     stop_mem.set()
     print(f"Construction time (excluding user input): {end_time - construction_start:.2f} seconds")
     print(f"Peak memory of the Python script: {peak_mem[1] / 1024**3:.2f} GB (Neo4j server not included)")
+    summary.data['python_peak_largest_process_gb'] = round(peak_mem[1] / 1024 ** 3, 3)
+    if cmon:
+        summary.data.update(cmon.stop())
+        print(f"Peak memory of the Neo4j container: {summary.data['neo4j_container_peak_gb']:.2f} GB")
+    report = {}
+    report_path = os.path.join(generator.get_import_folder_path(), 'connectivity_report.txt')
+    if os.path.exists(report_path):
+        with open(report_path) as f:
+            for line in f:
+                if ':' in line:
+                    k, v = line.split(':', 1)
+                    report[k.strip()] = v.strip()
+    summary.data['graph'] = {'connectivity_report': report}
+    summary.data['end_utc'] = utc_now()
+    summary.write()
     return 0
 
 
