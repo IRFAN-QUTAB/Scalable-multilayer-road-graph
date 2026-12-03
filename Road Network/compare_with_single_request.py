@@ -9,6 +9,32 @@ import networkx as nx
 import osmnx as ox
 import pandas as pd
 
+
+def read_graph_csv(path, **kwargs):
+    """pandas.read_csv of a road network CSV file, with or without the neo4j-admin types in the header
+    (osmnode_id:ID(RoadJunction) -> osmnode_id, :START_ID(...) -> source_id, :END_ID(...) -> target_id,
+    x:DOUBLE -> x); the column :TYPE (relationship type) is not kept"""
+    import csv
+    import re
+    import pandas as pd
+    with open(path, newline='', encoding='utf-8') as f:
+        header = next(csv.reader(f))
+    names = []
+    for c in header:
+        if c.startswith(':START_ID'):
+            names.append('source_id')
+        elif c.startswith(':END_ID'):
+            names.append('target_id')
+        elif c == ':TYPE':
+            names.append(':TYPE')
+        else:
+            names.append(re.sub(r':(ID(\(.*\))?|DOUBLE|STRING|INT|LONG|FLOAT|BOOLEAN)(\[\])?$', '', c))
+    df = pd.read_csv(path, header=0, names=names, **kwargs)
+    if ':TYPE' in df.columns:
+        df = df.drop(columns=':TYPE')
+    return df
+
+
 EDGE_ATTRIBUTES = ['length', 'highway', 'name', 'oneway', 'reversed', 'maxspeed',
                    'lanes', 'ref', 'access', 'junction', 'driveable']
 
@@ -55,8 +81,8 @@ def normalize_columns(df, renames):
 
 
 def load_cell_graph(nodes_csv, rels_csv):
-    nodes = pd.read_csv(nodes_csv, dtype=str, low_memory=False)
-    rels = pd.read_csv(rels_csv, dtype=str, low_memory=False)
+    nodes = read_graph_csv(nodes_csv, dtype=str, low_memory=False)
+    rels = read_graph_csv(rels_csv, dtype=str, low_memory=False)
     nodes = normalize_columns(nodes, {'id': 'osmnode_id', 'lon': 'x', 'lat': 'y'})
     rels = normalize_columns(rels, {'osmid': 'osmway_id'})
     G = nx.MultiDiGraph()
