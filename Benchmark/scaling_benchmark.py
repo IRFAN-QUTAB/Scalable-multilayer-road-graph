@@ -20,7 +20,7 @@ PATTERNS = {
     'edges': r"^Edges: (\d+)",
     'scc': r"^Strongly connected components: (\d+)",
     'cells': r"Will generate (\d+) sections",
-    'retries': r"(Retry \d+/\d+)",
+    'retries': r"(Error processing section \d+ \(attempt \d+\))",
     'overpass_mean_s': r"waiting for the Overpass server \(request and response\): sum [\d.]+ s, mean ([\d.]+) s",
     'osmnx_mean_s': r"OSMnx graph construction in the worker: sum [\d.]+ s, mean ([\d.]+) s",
     'waiting_share': r"Share of the cell time spent waiting for the Overpass server: ([\d.]+)%",
@@ -76,7 +76,7 @@ def main():
     parser.add_argument('--workers', type=int, nargs='+', default=[1, 2, 4, 8, 16, 32])
     parser.add_argument('--output-base', type=str, required=True,
                         help='folder for the runs (one subfolder per run) and the results file')
-    parser.add_argument('--script', type=str, default=os.path.join(here, '..', '1_road_network', 'road_network_parallel.py'),
+    parser.add_argument('--script', type=str, default=os.path.join(here, '..', 'Road Network', 'road_network_parallel.py'),
                         help='path of road_network_parallel.py')
     parser.add_argument('--repeats', type=int, default=1, help='runs for every number of workers (default 1)')
     parser.add_argument('--cleanup', action='store_true',
